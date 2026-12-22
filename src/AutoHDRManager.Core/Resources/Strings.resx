@@ -692,7 +692,8 @@ Monitoring: {1}</value>
   <data name="VideoDisabled" xml:space="preserve"><value>Off — videos open in VLC without HDR switching.</value></data>
   <data name="VideoHdrFallback" xml:space="preserve"><value>HDR could not be confirmed. Opening the video in VLC with the current display state.</value></data>
   <data name="VideoHdrUnavailable" xml:space="preserve"><value>Automatic HDR is unavailable for this video.</value></data>
-  <data name="VideoHelp" xml:space="preserve"><value>HDR10/HLG: enable HDR before VLC, restore it after VLC closes. Close VLC before the next movie.</value></data>
+  <data name="VideoHelp" xml:space="preserve"><value>Open the next movie in the same VLC window. HDR follows HDR10/HLG playback. Close VLC when finished.</value></data>
+  <data name="VideoVlcReplaceFailed" xml:space="preserve"><value>VLC did not confirm the switch. Close the managed VLC window and reopen the video.</value></data>
   <data name="VideoInvalidPath" xml:space="preserve"><value>Select one MKV or MP4 file using its full local or network path.</value></data>
   <data name="VideoReady" xml:space="preserve"><value>Ready — select this handler in Windows for double-click opening.</value></data>
   <data name="VideoRestoreVlc" xml:space="preserve"><value>Choose VLC as the default app</value></data>

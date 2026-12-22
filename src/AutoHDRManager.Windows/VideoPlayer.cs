@@ -36,27 +36,18 @@ public sealed class VideoPlayer : IVideoPlayer
     public static ProcessStartInfo CreateStartInfo(string executable, string file)
     {
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(executable)! };
-        start.ArgumentList.Add("--no-one-instance"); start.ArgumentList.Add("--no-one-instance-when-started-from-file");
+        // Only the first file starts a player. Keep it independent of VLC's global mutex, so
+        // it cannot forward a private path to an unrelated VLC. Later files go to this PID.
+        start.ArgumentList.Add("--no-one-instance");
+        start.ArgumentList.Add("--no-one-instance-when-started-from-file");
+        start.ArgumentList.Add("--extraintf=win_msg");
+        start.ArgumentList.Add("--no-playlist-enqueue");
         start.ArgumentList.Add("--"); start.ArgumentList.Add(VideoPath.Validate(file));
         return start;
     }
     public IVideoProcess Start(string executable, string path)
     {
-        try { return new OwnedProcess(Process.Start(CreateStartInfo(executable, path)) ?? throw new IOException("No process")); }
+        try { return new VlcSession(Process.Start(CreateStartInfo(executable, path)) ?? throw new IOException("No process")); }
         catch (Exception ex) { throw new VideoPlayerStartException(ex); }
-    }
-    private sealed class OwnedProcess : IVideoProcess
-    {
-        private readonly Process process;
-        public ProcessIdentity Identity { get; }
-        public OwnedProcess(Process value)
-        {
-            process = value;
-            // The retained OS handle, not the executable name or a reused PID, establishes lifetime.
-            _ = process.Handle;
-            Identity = new(process.Id, process.StartTime.ToUniversalTime().ToFileTimeUtc());
-        }
-        public bool HasExited => process.HasExited;
-        public void Dispose() => process.Dispose();
     }
 }

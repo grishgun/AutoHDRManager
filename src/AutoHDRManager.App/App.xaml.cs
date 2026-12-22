@@ -24,7 +24,8 @@ public partial class App : Application
         instance.Activated += () => window.DispatcherQueue.TryEnqueue(() => { window.ShowWindow(); });
         instance.LaunchRequested = window.EnqueueLaunch;
         instance.VideoRequested = window.EnqueueVideo;
-        instance.StartListening();
         window.Start();
+        // Queue the cold-start file before another Explorer activation can overtake it.
+        instance.StartListening();
     }
 }

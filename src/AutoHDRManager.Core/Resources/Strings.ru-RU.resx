@@ -692,7 +692,8 @@ HDR: {0}
   <data name="VideoDisabled" xml:space="preserve"><value>Выключено — видео открывается в VLC без переключения HDR.</value></data>
   <data name="VideoHdrFallback" xml:space="preserve"><value>HDR не удалось подтвердить. Видео открывается в VLC с текущим состоянием дисплея.</value></data>
   <data name="VideoHdrUnavailable" xml:space="preserve"><value>Автоматическое включение HDR для этого видео недоступно.</value></data>
-  <data name="VideoHelp" xml:space="preserve"><value>HDR10/HLG: включать HDR до VLC и восстанавливать после его закрытия. Перед следующим фильмом закройте VLC.</value></data>
+  <data name="VideoHelp" xml:space="preserve"><value>Следующий фильм откроется в том же окне VLC. HDR включается для HDR10/HLG. После просмотра закройте VLC.</value></data>
+  <data name="VideoVlcReplaceFailed" xml:space="preserve"><value>VLC не подтвердил смену фильма. Закройте управляемое окно VLC и откройте видео ещё раз.</value></data>
   <data name="VideoInvalidPath" xml:space="preserve"><value>Выберите один MKV или MP4 по полному локальному или сетевому пути.</value></data>
   <data name="VideoReady" xml:space="preserve"><value>Готово — для двойного клика выберите этот обработчик в Windows.</value></data>
   <data name="VideoRestoreVlc" xml:space="preserve"><value>Вернуть VLC приложением по умолчанию</value></data>

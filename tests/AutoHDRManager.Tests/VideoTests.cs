@@ -24,7 +24,29 @@ public sealed class VideoTests
         public string? Find(string? configuredPath) => Missing ? null : "vlc.exe";
         public IVideoProcess Start(string executable, string path) { Starts++; if (Fail) throw new VideoPlayerStartException(new IOException()); OnStart?.Invoke(); var child = new Child(Starts); Children.Add(child); return child; }
     }
-    private sealed class Child(int id) : IVideoProcess { public ProcessIdentity Identity => new(id, id); public bool HasExited { get; set; } public bool Disposed; public void Dispose() => Disposed = true; }
+    private sealed class Child(int id) : IVideoProcess
+    {
+        public ProcessIdentity Identity => new(id, id);
+        public bool HasExited { get; set; }
+        public bool Disposed;
+        public Func<bool, CancellationToken, Task>? OnPrepare;
+        public Action? OnReplace;
+        public List<string> Replacements = [];
+        public int Attempts;
+        public async Task PrepareReplacementAsync(bool resetOutput, CancellationToken token)
+        {
+            if (OnPrepare != null) await OnPrepare(resetOutput, token);
+            if (HasExited || Disposed) throw new VideoPlayerStartException(new IOException("Receiver exited"));
+        }
+        public void Replace(string path)
+        {
+            Attempts++;
+            if (HasExited || Disposed) throw new VideoPlayerStartException(new IOException("Stale receiver"));
+            OnReplace?.Invoke();
+            Replacements.Add(path);
+        }
+        public void Dispose() => Disposed = true;
+    }
     private sealed class Rig
     {
         public Hdr Hdr = new(); public Journal Journal = new(); public Sink Log = new(); public Monitor Monitor = new(); public Probe Probe = new(); public Player Player = new();
@@ -57,7 +79,189 @@ public sealed class VideoTests
     [Fact] public async Task HdrFailureStillOpensOnce() { var r = new Rig(); r.Hdr.FailWrite = true; await r.Open(); Assert.Equal(1, r.Player.Starts); Assert.Contains("VideoHdrFallback", r.Log.Events); }
     [Fact] public async Task FastDoubleOpenStartsOneProcess() { var r = new Rig(); await Task.WhenAll(r.Open(), r.Open()); Assert.Equal(1, r.Player.Starts); await r.Close(); Assert.False(r.Hdr.Enabled); }
     [Fact] public async Task ReopenAfterCloseStartsNewSession() { var r = new Rig(); await r.Open(); await r.Close(); await r.Open(); await r.Close(); Assert.Equal(new[] { true, false, true, false }, r.Hdr.Writes); }
-    [Fact] public async Task AnotherControlledVlcKeepsHdrOn() { var r = new Rig(); await r.Open(); await r.Open("second.mp4"); await r.Close(); Assert.True(r.Hdr.Enabled); r.Player.Children[0].HasExited = true; await r.Video.ReapAsync(); Assert.False(r.Hdr.Enabled); }
+    [Fact] public async Task SecondHdrMovieKeepsTheOriginalProcessAndSessionUntilRealExit()
+    {
+        var r = new Rig(); await r.Open();
+        var child = Assert.Single(r.Player.Children);
+        var session = r.Journal.Value!.Id;
+        r.Probe.Kind = VideoKind.Hlg;
+        await r.Open("second.mp4");
+        await r.Tick(); await r.Video.ReapAsync();
+        Assert.Equal(1, r.Player.Starts);
+        Assert.Equal(Path.GetFullPath("second.mp4"), Assert.Single(child.Replacements));
+        Assert.Equal(session, r.Journal.Value!.Id);
+        Assert.Equal(child.Identity, Assert.Single(r.Journal.Value.Processes));
+        Assert.False(child.Disposed); Assert.Equal(new[] { true }, r.Hdr.Writes);
+        await r.Close();
+        Assert.True(child.Disposed); Assert.Null(r.Journal.Value); Assert.Equal(new[] { true, false }, r.Hdr.Writes);
+    }
+    [Fact] public async Task HdrToSdrWaitsForOutputStopThenRestoresBeforeReplacement()
+    {
+        var r = new Rig(); await r.Open();
+        var child = Assert.Single(r.Player.Children);
+        var preparing = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool? enabledAtDispatch = null;
+        child.OnPrepare = (reset, token) => { preparing.TrySetResult(reset); return stopped.Task.WaitAsync(token); };
+        child.OnReplace = () => enabledAtDispatch = r.Hdr.Enabled;
+        r.Probe.Kind = VideoKind.Sdr;
+        var change = r.Open("sdr.mp4");
+        Assert.True(await preparing.Task.WaitAsync(TimeSpan.FromSeconds(5))); Assert.False(change.IsCompleted);
+        Assert.True(r.Hdr.Enabled); Assert.Empty(child.Replacements);
+        stopped.SetResult(); await change;
+        Assert.False(enabledAtDispatch); Assert.Null(r.Journal.Value);
+        Assert.Equal(Path.GetFullPath("sdr.mp4"), Assert.Single(child.Replacements));
+        Assert.Equal(1, r.Player.Starts); Assert.False(child.Disposed);
+        await r.Close(); Assert.Equal(new[] { true, false }, r.Hdr.Writes);
+    }
+    [Fact] public async Task SdrToHdrConfirmsAndSettlesBeforeSendingTheFileToTheSameProcess()
+    {
+        var r = new Rig(); r.Probe.Kind = VideoKind.Sdr; await r.Open("first.mp4");
+        var child = Assert.Single(r.Player.Children);
+        bool resetRequested = false; bool readyAtDispatch = false;
+        child.OnPrepare = (reset, _) => { resetRequested = reset; return Task.CompletedTask; };
+        child.OnReplace = () => readyAtDispatch = resetRequested && r.Waited && r.Hdr.Enabled &&
+            r.Log.Events.Contains("VideoHdrConfirmed");
+        r.Probe.Kind = VideoKind.Hdr10; await r.Open();
+        Assert.True(readyAtDispatch); Assert.Single(child.Replacements); Assert.Equal(1, r.Player.Starts);
+        Assert.Equal(child.Identity, Assert.Single(r.Journal.Value!.Processes));
+        await r.Close(); Assert.Equal(new[] { true, false }, r.Hdr.Writes);
+    }
+    [Fact] public async Task RapidOpensWaitForTheFirstHandoffAndIgnoreOnlyTheCurrentDuplicate()
+    {
+        var r = new Rig(); await r.Open();
+        var child = Assert.Single(r.Player.Children);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int preparing = 0;
+        child.OnPrepare = (_, token) => { preparing++; started.TrySetResult(); return ready.Task.WaitAsync(token); };
+        var second = r.Open("second.mp4");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var duplicate = r.Open("second.mp4");
+        var third = r.Open("third.mkv");
+        await r.Video.ReapAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, preparing); Assert.Empty(child.Replacements); Assert.False(child.Disposed);
+        ready.SetResult(); await Task.WhenAll(second, duplicate, third);
+        await r.Open("third.mkv");
+        Assert.Equal(new[] { Path.GetFullPath("second.mp4"), Path.GetFullPath("third.mkv") }, child.Replacements);
+        Assert.Equal(1, r.Player.Starts); Assert.Equal(new[] { true }, r.Hdr.Writes);
+        await r.Close(); Assert.False(r.Hdr.Enabled);
+    }
+    [Fact] public async Task AlreadyExitedOwnerIsReapedEvenForTheSameFile()
+    {
+        var r = new Rig(); await r.Open();
+        var old = Assert.Single(r.Player.Children); old.HasExited = true;
+        await r.Open();
+        Assert.True(old.Disposed); Assert.Equal(0, old.Attempts); Assert.Equal(2, r.Player.Starts);
+        Assert.Equal(r.Player.Children[^1].Identity, Assert.Single(r.Journal.Value!.Processes));
+        await r.Close(); Assert.False(r.Hdr.Enabled);
+    }
+    [Fact] public async Task ExitDuringPreparationDoesNotDispatchToStaleOwnerOrLeakItsDemand()
+    {
+        var r = new Rig(); await r.Open();
+        var old = Assert.Single(r.Player.Children);
+        old.OnPrepare = (_, _) => { old.HasExited = true; return Task.CompletedTask; };
+        await Assert.ThrowsAnyAsync<IOException>(() => r.Open("second.mp4"));
+        Assert.Equal(0, old.Attempts); Assert.Equal(1, r.Player.Starts);
+        await r.Video.ReapAsync(); Assert.True(old.Disposed); Assert.False(r.Hdr.Enabled);
+        await r.Open("second.mp4"); Assert.Equal(2, r.Player.Starts); await r.Close(); Assert.False(r.Hdr.Enabled);
+    }
+    [Fact] public async Task AmbiguousReceiverDoesNotStartAnotherVlcOrReleaseTheCurrentMovie()
+    {
+        var r = new Rig(); await r.Open();
+        var child = Assert.Single(r.Player.Children);
+        child.OnPrepare = (_, _) => throw new VideoPlayerStartException(new IOException("Ambiguous receiver"));
+        r.Probe.Kind = VideoKind.Sdr;
+        await Assert.ThrowsAnyAsync<IOException>(() => r.Open("second.mp4"));
+        await r.Tick(); await r.Video.ReapAsync();
+        Assert.Equal(1, r.Player.Starts); Assert.Equal(0, child.Attempts);
+        Assert.False(child.Disposed); Assert.Equal(new[] { true }, r.Hdr.Writes);
+        await r.Close(); Assert.False(r.Hdr.Enabled);
+    }
+    [Theory][InlineData(VideoKind.Hdr10)][InlineData(VideoKind.Sdr)]
+    public async Task FailedDispatchIsNeverRetriedAndCannotLeakOrPrematurelyDropHdr(VideoKind next)
+    {
+        var r = new Rig(); await r.Open();
+        var child = Assert.Single(r.Player.Children);
+        child.OnReplace = () => throw new VideoPlayerStartException(new IOException("Handoff failed"));
+        r.Probe.Kind = next;
+        await Assert.ThrowsAnyAsync<IOException>(() => r.Open("second.mp4"));
+        await r.Tick(); await r.Video.ReapAsync();
+        Assert.Equal(1, r.Player.Starts); Assert.Equal(1, child.Attempts); Assert.Empty(child.Replacements);
+        Assert.Equal(next == VideoKind.Hdr10, r.Hdr.Enabled);
+        await r.Close(); Assert.Equal(new[] { true, false }, r.Hdr.Writes); Assert.Null(r.Journal.Value);
+    }
+    [Fact] public async Task CancelledReplacementBeforeStopPreservesTheCurrentMovie()
+    {
+        var r = new Rig(); await r.Open();
+        using var cts = new CancellationTokenSource();
+        var child = Assert.Single(r.Player.Children);
+        child.OnPrepare = (_, token) => { cts.Cancel(); token.ThrowIfCancellationRequested(); return Task.CompletedTask; };
+        r.Probe.Kind = VideoKind.Sdr;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => r.Video.OpenAsync(Path.GetFullPath("next.mp4"), cts.Token));
+        Assert.Equal(0, child.Attempts); Assert.Equal(1, r.Player.Starts); Assert.True(r.Hdr.Enabled);
+        await r.Close(); Assert.False(r.Hdr.Enabled);
+    }
+    [Fact] public async Task FailedSdrToHdrDispatchReleasesOnlyTheNewDemand()
+    {
+        var r = new Rig(); r.Probe.Kind = VideoKind.Sdr; await r.Open();
+        var child = Assert.Single(r.Player.Children);
+        child.OnReplace = () => throw new VideoPlayerStartException(new IOException("Receiver lost"));
+        r.Probe.Kind = VideoKind.Hdr10;
+        await Assert.ThrowsAnyAsync<IOException>(() => r.Open("second.mp4"));
+        await r.Tick();
+        Assert.Equal(1, child.Attempts); Assert.Equal(1, r.Player.Starts);
+        Assert.Equal(new[] { true, false }, r.Hdr.Writes); Assert.Null(r.Journal.Value);
+        await r.Close(); Assert.False(r.Hdr.Enabled);
+    }
+    [Fact] public async Task InitiallyEnabledHdrStaysOnThroughBothKindsOfSwitch()
+    {
+        var r = new Rig(); r.Hdr.Enabled = true; await r.Open();
+        r.Probe.Kind = VideoKind.Sdr; await r.Open("sdr.mp4");
+        r.Probe.Kind = VideoKind.Hdr10; await r.Open("hdr.mkv");
+        await r.Close();
+        Assert.Equal(2, Assert.Single(r.Player.Children).Replacements.Count);
+        Assert.True(r.Hdr.Enabled); Assert.Empty(r.Hdr.Writes);
+    }
+    [Fact] public async Task ManualOverrideSurvivesAnHdrMovieChange()
+    {
+        var r = new Rig(); await r.Open(); r.Hdr.Enabled = false; await r.Tick();
+        Assert.True(r.Engine.ManualOverride); await r.Open("second.mp4");
+        Assert.Single(Assert.Single(r.Player.Children).Replacements);
+        Assert.False(r.Hdr.Enabled); await r.Close(); Assert.Equal(new[] { true }, r.Hdr.Writes);
+    }
+    [Fact] public async Task ManualOverrideDuringStabilizationSurvivesFallbackAndFurtherMovies()
+    {
+        Rig? r = null;
+        r = new Rig((_, _) => { r!.Hdr.Enabled = false; return Task.CompletedTask; });
+        r.Probe.Kind = VideoKind.Sdr; await r.Open("first.mp4");
+        r.Probe.Kind = VideoKind.Hdr10; await r.Open("second.mkv");
+        Assert.Contains("VideoHdrFallback", r.Log.Events);
+        await r.Open("third.mkv");
+        Assert.Equal(2, Assert.Single(r.Player.Children).Replacements.Count);
+        await r.Close();
+        Assert.Equal(new[] { true }, r.Hdr.Writes);
+        Assert.False(r.Hdr.Enabled);
+    }
+    [Fact] public async Task GameKeepsHdrWhenTheNextMovieIsSdr()
+    {
+        var r = new Rig(); await r.Open();
+        r.Monitor.Values = [new(new(99, 100), r.Game.ExecutablePath, "game")];
+        r.Probe.Kind = VideoKind.Sdr; await r.Open("second.mp4");
+        Assert.Single(Assert.Single(r.Player.Children).Replacements); Assert.True(r.Hdr.Enabled);
+        r.Monitor.Values = []; await r.Tick(); Assert.False(r.Hdr.Enabled);
+        await r.Close(); Assert.Equal(new[] { true, false }, r.Hdr.Writes);
+    }
+    [Fact] public async Task ReconnectedDisplayRestoresTheOriginalStateAfterAnotherHdrMovie()
+    {
+        var r = new Rig(); await r.Open();
+        var now = DateTimeOffset.UtcNow; r.Hdr.Missing = true; await r.Tick(now);
+        r.Hdr.Missing = false; await r.Tick(now.AddSeconds(6)); await r.Tick(now.AddSeconds(7));
+        Assert.Contains("DisplayReconnected", r.Log.Events); await r.Open("second.mp4");
+        Assert.Single(Assert.Single(r.Player.Children).Replacements);
+        Assert.False(r.Journal.Value!.Original); Assert.Equal(new[] { true }, r.Hdr.Writes);
+        await r.Close(); Assert.Equal(new[] { true, false }, r.Hdr.Writes);
+    }
     [Fact] public async Task UnrelatedExistingVlcDoesNotOwnOrBlockSession() { var r = new Rig(); r.Monitor.Values = [new(new(900, 800), Path.GetFullPath("vlc.exe"), "vlc")]; await r.Open(); await r.Close(); Assert.Equal(new[] { true, false }, r.Hdr.Writes); Assert.Equal(1, r.Player.Starts); }
     [Fact] public async Task VideoExitCannotRestoreWhileGameIsRunning()
     {

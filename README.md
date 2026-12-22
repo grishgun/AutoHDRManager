@@ -6,7 +6,7 @@
 
 **Auto HDR Manager automatically switches Windows HDR on for selected games and HDR10/HLG movies, then restores your previous display state when you're done.**
 
-**[Download Latest Release](https://github.com/grishgun/AutoHDRManager/releases/latest)** · [All releases](https://github.com/grishgun/AutoHDRManager/releases) · [What's new in v1.3.0](docs/V1.3.0-RELEASE-NOTES.md) · [Report an issue](https://github.com/grishgun/AutoHDRManager/issues)
+**[Download Latest Release](https://github.com/grishgun/AutoHDRManager/releases/latest)** · [All releases](https://github.com/grishgun/AutoHDRManager/releases) · [What's new in v1.3.1](docs/V1.3.1-RELEASE-NOTES.md) · [Report an issue](https://github.com/grishgun/AutoHDRManager/issues)
 
 Portable, free and open source for Windows 11. This app controls **system HDR**; it does not convert SDR content into HDR and is not the Windows **Auto HDR** game-conversion feature.
 
@@ -19,7 +19,7 @@ Portable, free and open source for Windows 11. This app controls **system HDR**;
 - Use a searchable game library, grid/list views, local PNG/JPG/WEBP covers and optional SteamGridDB with your own API key.
 - Switch between English/Russian and system/light/dark appearance. Read HDR and taskbar diagnostics when troubleshooting.
 
-**v1.3.0 adds Smart Video HDR**, a discreet version label and familiar VLC file icons. Game-launch behavior and the validated HDR engine are retained.
+**v1.3.1 fixes extra VLC windows.** Double-click another movie in Explorer to switch playback in the same VLC window opened by Auto HDR Manager.
 
 ## Screenshots
 
@@ -30,7 +30,7 @@ Actual v1.3.0 windows from an isolated safe profile, with fictional games and or
 ## Requirements
 
 - Windows 11 **x64**, an HDR-capable display, compatible GPU/driver and display connection. Minimum target build: 22000; user acceptance: build 26300 / Gigabyte MO34WQC2.
-- **VLC** installed or selected in settings for Smart Video HDR. Games do not require VLC.
+- For Smart Video HDR, use **VLC 3.0.x for Windows** with its standard Qt interface. Switching movies in one window was tested with VLC 3.0.21. Games do not require VLC.
 - No separate .NET SDK/runtime, Windows App SDK, FFmpeg or MediaInfo installation: the portable EXE includes its runtime components and metadata detector.
 - WEBP covers require a working Windows WEBP decoder; PNG/JPG are also supported.
 - The executable is unsigned. Check its SHA-256 before running. Hardware and HDR output quality are not guaranteed across all GPU, display, driver and VLC versions.
@@ -74,14 +74,19 @@ Smart Video HDR is **off by default**. To enable ordinary double-click playback:
 2. Enable **Smart Video HDR** in the **Video HDR** settings section. Keep automatic HDR management enabled.
 3. Click **Set up MKV/MP4 opening**.
 4. In Windows 11 Default Apps, select **Auto HDR Manager Video** for the extensions you want: MKV, MP4 or both.
-5. Open movies with a normal double click in Explorer.
-6. **Fully close the controlled VLC window/process after viewing** so the original HDR state can be restored.
+5. Double-click a movie in Explorer. To switch movies, double-click another file.
+6. When you're done, **quit the VLC instance opened by the manager** so it can restore your original HDR state.
 
-HDR10 and HLG are detected automatically. HDR is enabled and confirmed before VLC starts; SDR video does not turn it on. Games and HDR videos share the same session, so closing one does not restore HDR while another still needs it. Your manual HDR changes take priority.
+The next movie replaces the current one in the same window without waiting in a queue. VLC may still list earlier files in its playlist. The manager only controls the VLC instance it started. Keep the manager running during playback.
+
+- **HDR10 or HLG** — the manager detects the format, enables Windows HDR and confirms it is on before sending the movie to VLC, even when switching from SDR. HDR stays on between HDR movies.
+- **SDR** — an SDR movie never turns on HDR. When switching from HDR to SDR, the manager waits for the previous video output to stop, then restores the original display state before starting the SDR movie.
+
+If a game still needs HDR or HDR was already on before the session, it stays on. Your manual HDR changes take priority.
 
 **Dolby Vision is not specifically supported.** A file with an explicitly compatible HDR10/HLG base layer may use that layer; Dolby Vision-only or ambiguous metadata does not enable HDR. Unrecognized metadata and HDR-preparation failures fall back to ordinary VLC playback in the current display state.
 
-MediaInfo is bundled; no separate metadata tools are needed. VLC's standard MKV/MP4 icons are preserved when VLC is available. The manager uses a separate controlled VLC instance and does not take over or close unrelated VLC windows. Keep the manager running during playback.
+MediaInfo is bundled. No separate metadata tools are needed. VLC's standard MKV/MP4 icons are preserved when VLC is available.
 
 To undo the file-handler choice, use **Choose VLC as the default app** or Windows Default Apps and select VLC for MKV/MP4. The manager never edits UserChoice directly. Disabling Smart Video HDR leaves its handler as a VLC passthrough until you choose a different default.
 
@@ -102,14 +107,16 @@ Choose **English**, **Русский** or **System** at the bottom of the expand
 
 - **HDR unavailable:** check the display, connection and driver in Windows and the app's Diagnostics.
 - **Game not detected:** configure its real executable, including a child shipping process when necessary.
-- **HDR remains enabled:** fully close controlled VLC processes and tracked games. An initially enabled HDR state or a manual override may correctly keep it on.
+- **HDR remains enabled** — quit the VLC instance opened by the manager and any tracked games. HDR may stay on if it was already enabled or you changed it manually.
 - **Monitor disconnected:** the original state is retained. Restoration after the last process exits is bounded to 10 minutes / 120 topology probes and requires reliable display identification. Ambiguous identity or an observed manual change prevents writes. [Safeguards](docs/HDR-RECONNECT-RCA-1.2.4.md).
 - **Old video icon:** close and reopen the Explorer folder after the manager refreshes its registration.
 - **Bug reports:** use [Issues](https://github.com/grishgun/AutoHDRManager/issues); redact private paths and logs first. Security reports: [SECURITY.md](SECURITY.md).
 
 ## Validation and development
 
-**188/188 local automated tests passed**, including HDR ownership/reconnect regressions, game/video coordination, IPC, shortcuts and PNG/JPG/WEBP decoding. **17/17 user acceptance checks passed** on Windows 11 / MO34WQC2, covering HDR10, SDR, original HDR ON, reconnect, manual override, cold start, games with VLC, icons and version display.
+**206/206 local automated tests passed** for v1.3.1, covering rapid file changes, VLC process tracking, HDR restoration, display reconnects, games with video, IPC, shortcuts and PNG/JPG/WEBP decoding.
+
+Switching between SDR and HDR10 in the same VLC 3.0.21 window was verified on Windows 11 with a Gigabyte MO34WQC2.
 
 **HLG has automated coverage, but physical HLG playback has not been confirmed.** These checks do not establish compatibility with every monitor, GPU or reconnect scenario.
 

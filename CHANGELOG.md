@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1 — 2026-12-22
+
+- Fixed Smart Video HDR opening a separate VLC window for every file. Subsequent Explorer opens play immediately in the same managed VLC 3.0 window.
+- Recreate the video output when switching between SDR and HDR. Keep HDR active between HDR movies and release the video demand when switching to SDR or closing VLC.
+- Preserve manual HDR overrides, other active HDR users and the original display state. Serialize rapid opens and reject uncertain VLC targets.
+
 ## 1.3.0 — 2026-11-07
 
 **Smart Video HDR** adds opt-in automatic Windows HDR management for HDR10/HLG MKV/MP4 movies opened in VLC.

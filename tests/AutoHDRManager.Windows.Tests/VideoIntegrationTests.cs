@@ -11,11 +11,32 @@ public sealed class VideoIntegrationTests : IDisposable
     private readonly string root = Path.Combine(Path.GetTempPath(), "HdrVideo-" + Guid.NewGuid().ToString("N"));
     public VideoIntegrationTests() => Directory.CreateDirectory(root);
     [Theory][InlineData("C:\\Films\\фильм с пробелами.mp4")][InlineData("\\\\server\\share\\кино & фильм.mkv")]
-    public void VlcArgumentsPreservePathAsOneArgumentAndDisableInstanceReuse(string file)
+    public void OnlyTheInitialPlayerStartsWithLocalMessageReceiverAndOnePath(string file)
     {
         var start = VideoPlayer.CreateStartInfo(@"C:\Program Files\VideoLAN\VLC\vlc.exe", file);
         Assert.False(start.UseShellExecute); Assert.Equal("", start.Arguments);
-        Assert.Equal(new[] { "--no-one-instance", "--no-one-instance-when-started-from-file", "--", file }, start.ArgumentList);
+        Assert.Equal(new[] { "--no-one-instance", "--no-one-instance-when-started-from-file", "--extraintf=win_msg", "--no-playlist-enqueue", "--", file }, start.ArgumentList);
+    }
+    [Theory][InlineData(4)][InlineData(8)]
+    public void ReplacementIsOneImmediateUtf8FileWithTargetSizedLength(int wordSize)
+    {
+        const string file = @"\\server\share\Кино & фильм 1.mp4";
+        byte[] packet = VlcSession.Packet(file, wordSize);
+        using var reader = new BinaryReader(new MemoryStream(packet));
+        Assert.Equal(1, reader.ReadInt32());
+        Assert.Equal(0, reader.ReadInt32());
+        long length = wordSize == 4 ? reader.ReadInt32() : reader.ReadInt64();
+        Assert.Equal(Encoding.UTF8.GetByteCount(file) + 1, length);
+        Assert.Equal(file + "\0", Encoding.UTF8.GetString(reader.ReadBytes((int)length)));
+        Assert.Equal(packet.Length, reader.BaseStream.Position);
+        Assert.Throws<ArgumentException>(() => VlcSession.Packet(@"C:\film.mp4:option.mp4", wordSize));
+    }
+    [Fact] public void ReceiverMustBeUniqueSupportedAndOwnedByTheStartedPlayer()
+    {
+        const string title = "VLC ipc 3.0.21";
+        Assert.Equal((nint)32, VlcSession.SelectReceiver([(11, 99, title), (32, 7, title)], 7));
+        Assert.Equal(0, VlcSession.SelectReceiver([(11, 99, title), (32, 7, "VLC ipc 4.0.0")], 7));
+        Assert.Throws<IOException>(() => VlcSession.SelectReceiver([(11, 7, title), (32, 7, title)], 7));
     }
     [Theory][InlineData("C:\\movie.mp4:alternate.mp4")][InlineData("\\\\.\\device.mkv")][InlineData("relative.mkv")][InlineData("C:\\bad\"movie.mkv")]
     public void InvalidVideoPathsAreRejected(string file) => Assert.Throws<ArgumentException>(() => VideoPath.Validate(file));

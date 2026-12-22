@@ -8,7 +8,13 @@ public interface IVideoPlayer
     string? Find(string? configuredPath);
     IVideoProcess Start(string executable, string path);
 }
-public interface IVideoProcess : IDisposable { ProcessIdentity Identity { get; } bool HasExited { get; } }
+public interface IVideoProcess : IDisposable
+{
+    ProcessIdentity Identity { get; }
+    bool HasExited { get; }
+    Task PrepareReplacementAsync(bool resetOutput, CancellationToken token);
+    void Replace(string path);
+}
 
 public static class VideoPath
 {
@@ -49,20 +55,29 @@ public sealed class VideoLaunchService(HdrEngine engine, IGameProcessMonitor mon
     Func<TimeSpan, CancellationToken, Task>? delay = null)
 {
     private readonly SemaphoreSlim gate = new(1, 1);
-    private readonly Dictionary<Guid, (string Path, IVideoProcess Process)> running = [];
+    private sealed record Playback(IVideoProcess Process, string? Path, Guid? Demand, VideoKind Kind, bool Overridden)
+    {
+        public long Started { get; } = Environment.TickCount64;
+    }
+    private Playback? running;
     public async Task OpenAsync(string file, CancellationToken token = default)
     {
         file = VideoPath.Validate(file);
         await gate.WaitAsync(token);
-        Guid request = Guid.NewGuid(); bool demanded = false; IVideoProcess? process = null;
+        Guid request = Guid.NewGuid();
+        Guid? replacedDemand = null;
+        bool reserved = false, dispatchAttempted = false;
         try
         {
-            if (running.Count > 0)
+            if (running?.Process.HasExited == true)
+            {
                 await engine.TickAsync(await monitor.SnapshotAsync(token), games(), DateTimeOffset.UtcNow, token);
-            await ReapCoreAsync();
-            if (running.Values.Any(p => StringComparer.OrdinalIgnoreCase.Equals(p.Path, file)))
+                await ReapCoreAsync();
+            }
+            if (running != null && Environment.TickCount64 - running.Started < 1000 &&
+                StringComparer.OrdinalIgnoreCase.Equals(running.Path, file))
             { log.Write("DuplicateVideoIgnored"); return; }
-            string executable = player.Find(settings.VlcPath) ?? throw new InvalidOperationException("VideoVlcMissing");
+            string? executable = running == null ? player.Find(settings.VlcPath) ?? throw new InvalidOperationException("VideoVlcMissing") : null;
             var metadata = new VideoMetadata(VideoKind.Unknown, "FeatureDisabled");
             if (settings.SmartVideoHdr)
             {
@@ -71,40 +86,69 @@ public sealed class VideoLaunchService(HdrEngine engine, IGameProcessMonitor mon
                 catch (Exception ex) { metadata = new(VideoKind.Unknown, "ProbeFailed"); log.Write("VideoProbeFailed", new { Error = ex.GetType().Name }); }
             }
             log.Write("VideoMetadata", new { Kind = metadata.Kind.ToString(), metadata.Reason, metadata.Transfer, metadata.Primaries, metadata.Depth, metadata.HdrFormat }); // No movie name/path or viewing history is persisted.
-            if (settings.SmartVideoHdr && metadata.Kind is VideoKind.Hdr10 or VideoKind.Hlg)
+            bool hdr = settings.SmartVideoHdr && metadata.Kind is VideoKind.Hdr10 or VideoKind.Hlg;
+            if (running != null)
+            {
+                bool reset = running.Kind != metadata.Kind || (running.Demand != null) != hdr;
+                // A stop timeout leaves the previous file's playback state uncertain.
+                if (reset) running = running with { Path = null };
+                await running.Process.PrepareReplacementAsync(reset, token);
+            }
+            if (running != null || hdr)
+                await engine.TickAsync(await monitor.SnapshotAsync(token), games(), DateTimeOffset.UtcNow, token);
+            var previous = running;
+            bool overridden = previous?.Overridden == true || (previous?.Demand != null && engine.ManualOverride);
+            if (!hdr && previous?.Demand is Guid old)
+            {
+                // The old renderer has stopped. Restore before VLC creates the SDR output.
+                running = previous with { Demand = null, Overridden = overridden };
+                await engine.ReleaseVideoAsync(old);
+            }
+
+            ProcessIdentity Dispatch()
+            {
+                dispatchAttempted = true;
+                var process = previous?.Process ?? player.Start(executable!, file);
+                if (previous != null) process.Replace(file);
+                if (reserved) replacedDemand = previous?.Demand;
+                running = new(process, file, reserved ? request : hdr ? previous?.Demand : null, metadata.Kind, overridden);
+                return process.Identity;
+            }
+
+            if (hdr && !overridden)
             {
                 try
                 {
-                    await engine.TickAsync(await monitor.SnapshotAsync(token), games(), DateTimeOffset.UtcNow, token);
-                    demanded = true; await engine.PrepareVideoAsync(request, token);
+                    reserved = true;
+                    await engine.PrepareVideoAsync(request, token);
                     await (delay ?? Task.Delay)(TimeSpan.FromSeconds(1), token);
-                    await engine.DispatchVideoAsync(request, () => (process = player.Start(executable, file)).Identity, token);
+                    await engine.DispatchVideoAsync(request, Dispatch, token);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-                catch (Exception ex) when (process == null)
+                catch (Exception ex) when (!dispatchAttempted)
                 {
-                    // A player start failure is not retried; HDR failure must not prevent playback.
-                    if (ex is VideoPlayerStartException) throw;
+                    // Only an HDR preparation failure may fall back. Never resend a file on timeout.
+                    overridden |= engine.ManualOverride;
                     try { await engine.ReleaseVideoAsync(request); }
                     catch (Exception restoreError) { log.Write("VideoRestoreFailed", new { Error = restoreError.GetType().Name }); }
-                    demanded = false;
+                    reserved = false;
                     log.Write("VideoHdrFallback", new { Error = ex.GetType().Name });
                     if (settings.Notifications) notifications.Show(Localization.Get("VideoTitle"), Localization.Get("VideoHdrFallback"));
                 }
             }
-            token.ThrowIfCancellationRequested();
-            process ??= player.Start(executable, file);
-            running.Add(request, (file, process));
-            log.Write("VideoStarted", new { RequestId = request, process.Identity.Pid, HdrDemand = demanded });
+            if (!dispatchAttempted) { token.ThrowIfCancellationRequested(); Dispatch(); }
+            log.Write(previous == null ? "VideoStarted" : "VideoReplaced", new { RequestId = request, running!.Process.Identity.Pid, HdrDemand = running.Demand != null });
         }
-        catch
+        finally
         {
-            if (demanded && process == null) await engine.ReleaseVideoAsync(request);
-            // Never terminate a player, even if a later bookkeeping operation fails.
-            if (process != null && !running.ContainsKey(request)) running.Add(request, (file, process));
-            throw;
+            try
+            {
+                // HDR-to-HDR overlaps reservations until handoff, even if journal persistence fails.
+                if (reserved && running?.Demand != request) await engine.ReleaseVideoAsync(request);
+                if (replacedDemand is Guid replaced) await engine.ReleaseVideoAsync(replaced);
+            }
+            finally { gate.Release(); }
         }
-        finally { gate.Release(); }
     }
     public async Task ReapAsync()
     {
@@ -113,18 +157,16 @@ public sealed class VideoLaunchService(HdrEngine engine, IGameProcessMonitor mon
     }
     private async Task ReapCoreAsync()
     {
-        foreach (var item in running.ToArray())
-        {
-            if (!item.Value.Process.HasExited) continue;
-            await engine.ReleaseVideoAsync(item.Key);
-            item.Value.Process.Dispose(); running.Remove(item.Key);
-            log.Write("VideoExited", new { RequestId = item.Key });
-        }
+        if (running == null || !running.Process.HasExited) return;
+        if (running.Demand is Guid id) await engine.ReleaseVideoAsync(id);
+        log.Write("VideoExited", new { running.Process.Identity.Pid, RequestId = running.Demand });
+        running.Process.Dispose();
+        running = null;
     }
     public async Task DrainAsync()
     {
         await gate.WaitAsync();
-        try { foreach (var entry in running.Values) entry.Process.Dispose(); running.Clear(); }
+        try { running?.Process.Dispose(); running = null; }
         finally { gate.Release(); }
     }
 }

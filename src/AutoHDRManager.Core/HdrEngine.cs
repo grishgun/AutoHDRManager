@@ -399,7 +399,8 @@ public sealed class HdrEngine(IHdrController hdr, ISessionRepository journal, IN
                 throw new InvalidOperationException("VideoHdrUnavailable");
             token.ThrowIfCancellationRequested();
             videoDemands[id] = start();
-            session.Processes = active.Concat(videoDemands.Values.OfType<ProcessIdentity>()).ToList(); journal.Save(session);
+            // Two overlapping video reservations can refer to the same VLC during a handoff.
+            session.Processes = active.Union(videoDemands.Values.OfType<ProcessIdentity>()).ToList(); journal.Save(session);
         }
         finally { gate.Release(); }
     }
